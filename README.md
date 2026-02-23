@@ -1,58 +1,64 @@
-# Emby HEVC QSV Bitrate Cap Fix
+# Emby HEVC QSV Bitrate Cap Workaround
 
-Fixes Emby's incorrect 39 Mbps cap on Intel QSV HEVC hardware encoding.
+A workaround for an issue where Emby's HEVC QSV encoder is capped at 39 Mbps due to HEVC Level 5.1 reporting from the Intel MFX runtime, causing a fallback to software encoding for high-bitrate content.
 
 ## The Problem
 
-Emby misreads the Intel QSV runtime's HEVC encoder capability. It interprets HEVC Level 5.1 as a hard **40,000 kbps (39 Mbps)** bitrate cap. When content exceeds this threshold, Emby falls back to **software `libx265` encoding**, which pins all CPU cores — even though the Intel GPU handles 100+ Mbps just fine.
+When HEVC encoding is enabled in Emby with Intel QSV hardware, the HEVC encoder's maximum bitrate is reported as **39 Mbit/s** (derived from HEVC Level 5.1, Main Tier). When content bitrate exceeds this threshold, Emby falls back to **software `libx265` encoding**, which is significantly more CPU-intensive.
 
-This affects **all Intel QSV devices**: iGPUs (UHD 630/730/770, Iris Xe, etc.) and discrete Arc GPUs (A380, A750, A770, etc.).
+In our testing, the Intel QSV hardware was able to encode HEVC at bitrates well above 39 Mbps when invoked directly via `ffmpeg`, suggesting the Level 5.1 reported by the MFX runtime may not reflect the hardware's actual encoding capability.
 
-### Before the fix
-
-```
-HEVC QSV Encoder: MaxBitRate = 39 Mbit/s   ← Emby's incorrect cap
-4K HEVC content at 51 Mbps → exceeds cap → falls back to libx265 (SOFTWARE)
-CPU usage: 100% across all cores
-```
-
-### After the fix
+### Before
 
 ```
-HEVC QSV Encoder: MaxBitRate = 156 Mbit/s  ← Corrected cap
-4K HEVC content at 51 Mbps → under cap → uses hevc_qsv (HARDWARE)
-CPU usage: 3%
+HEVC QSV Encoder: MaxBitRate = 39 Mbit/s
+4K HEVC content at 51 Mbps → exceeds reported cap → falls back to libx265 (software)
+Result: high CPU usage
 ```
 
-## Root Cause Analysis
+### After
 
-The chain of events:
+```
+HEVC QSV Encoder: MaxBitRate = 156 Mbit/s
+4K HEVC content at 51 Mbps → within cap → uses hevc_qsv (hardware)
+Result: low CPU usage
+```
 
-1. **Intel's QSV runtime** (`libmfx-gen` / `vpl-gpu-rt`) reports `MaxLevel = 153` for HEVC encoding when queried at runtime
-2. **Emby's `ffdetect`** reads this value and passes it to the server
-3. **`Emby.Media.Model.dll`** maps value `153` to the enum `HevcLevel51`
-4. **`HevcLevel51`** has a .NET attribute `[MaxBitRateK(40000.0)]`
-5. Emby converts this using a factor of 1024 (not 1000): `40000 × 1024 = 40,960,000 bps`
-6. Displayed as `40960000 / 1024 / 1024 = 39 Mbit/s`
+## Background
 
-**The irony**: Intel's driver source code ([`vpl-gpu-rt`](https://github.com/intel/vpl-gpu-rt)) actually reports `MaxcodecLevel = MFX_TIER_HEVC_HIGH | MFX_LEVEL_HEVC_62` (Level 6.2 High Tier) in `hevcehw_base_query_impl_desc.cpp`. The Level 5.1 comes from a runtime query that returns the *minimum* level for the current encoding parameters, not the hardware's maximum capability.
+The Intel MFX runtime (`libmfx-gen` / `vpl-gpu-rt`) returns `MaxLevel = 153` (HEVC Level 5.1) when Emby's `ffdetect` queries the HEVC encoder capabilities. `Emby.Media.Model.dll` maps this level to `[MaxBitRateK(40000.0)]`, which is displayed as "39 Mbit/s".
 
-Direct `ffmpeg` testing confirms the hardware encodes at 100+ Mbps without issues:
+Interestingly, the Intel driver source code ([`vpl-gpu-rt`](https://github.com/intel/vpl-gpu-rt)) sets `MaxcodecLevel = MFX_TIER_HEVC_HIGH | MFX_LEVEL_HEVC_62` (Level 6.2 High Tier) in `hevcehw_base_query_impl_desc.cpp` — a higher level than what the runtime query returns. This suggests the Level 5.1 value may represent the minimum level for the default encoding parameters rather than the hardware's maximum capability.
+
+In our testing, encoding at 50–80 Mbps via direct `ffmpeg` invocation with `hevc_qsv` worked without issue:
 
 ```bash
-# This works perfectly — proves the GPU can do it
-ffmpeg -hwaccel qsv -i input_4k_hdr.mkv -c:v hevc_qsv -b:v 80M -y output.mkv
+ffmpeg -hwaccel qsv -i input_4k.mkv -c:v hevc_qsv -b:v 80M -y output.mkv
 ```
 
-## The Fix
+**Note:** We have only tested this on an Intel Arc A380 (DG2). Behavior may differ on other Intel hardware generations. Please report your results if you try this on different hardware.
 
-A **2-byte hex patch** to `Emby.Media.Model.dll` that changes the `MaxBitRateK` attribute on `HevcLevel51` from `40000.0` to `160000.0` (IEEE 754 double precision).
+## What This Script Does
+
+It applies a **2-byte hex patch** to `Emby.Media.Model.dll` that changes the `MaxBitRateK` attribute on the `HevcLevel51` enum from `40000.0` to `160000.0` (IEEE 754 double precision). This raises the reported cap from 39 Mbps to 156 Mbps.
 
 | Offset | Before | After | Meaning |
 |--------|--------|-------|----------|
 | Varies by version | `E3 40` | `03 41` | 40000.0 → 160000.0 (kbps) |
 
 The script finds the correct offset automatically by searching for the byte pattern and verifying it's surrounded by other HEVC level values (Level 4.0, 5.0, 5.2) as a safety check.
+
+## Disclaimer
+
+This script modifies a proprietary Emby Server binary. Use it at your own risk.
+
+- This is an **unofficial community workaround**, not an endorsed solution
+- It may not be appropriate for all hardware configurations
+- Future Emby updates could change the DLL format, which would require script updates
+- The script is designed to fail safely if it can't verify the patch target
+- Always keep the backup and know how to revert
+
+If Emby addresses this in a future release, this workaround will no longer be needed.
 
 ## Quick Start
 
@@ -114,7 +120,7 @@ The script is idempotent — it detects if the patch is already applied and skip
 ## Requirements
 
 - **Emby Server** running in Docker (`emby/embyserver`)
-- **Intel QSV hardware** (any Intel GPU with QuickSync — iGPU or Arc)
+- **Intel QSV hardware** (Intel GPU with QuickSync)
 - **Perl 5.10+** on the Docker host (pre-installed on most Linux distros)
 - **Docker CLI** access on the host
 
@@ -124,18 +130,19 @@ The script is idempotent — it detects if the patch is already applied and skip
 |-----------|----------|
 | Emby Server | 4.9.x |
 | Container | `emby/embyserver:latest` |
-| GPU | Intel Arc A380 (DG2), Intel UHD 770 (i5-13600K) |
+| GPU | Intel Arc A380 (DG2) |
 | Host OS | Unraid 7.x |
 | Intel Driver | `libmfx-gen` 1.2.15, `iHD_drv_video` 25.2.4 |
 
-Should work on any Docker host (Ubuntu, Debian, Fedora, etc.) with Intel QSV hardware.
+If you test this on other hardware (older/newer iGPUs, other Arc cards, etc.), please open an issue with your results so we can track compatibility.
 
 ## Related
 
-- [Emby Community Thread: Intel QuickSync H.265 max bitrate 39 Mbit/s](https://emby.media/community/index.php?/topic/146117-intel-quicksync-h265-max-bitrate-39mbits-falls-back-to-software-encoding-above-this-threshold/)
-- [Intel vpl-gpu-rt source code](https://github.com/intel/vpl-gpu-rt) — shows the driver reports Level 6.2, not 5.1
+- [Emby Community Thread](https://emby.media/community/index.php?/topic/146117-intel-quicksync-h265-max-bitrate-39mbits-falls-back-to-software-encoding-above-this-threshold/) — other users observing the same 39 Mbps cap
+- [Intel vpl-gpu-rt source code](https://github.com/intel/vpl-gpu-rt) — Intel's open-source QSV runtime
 - [HEVC Level/Tier bitrate tables](https://en.wikipedia.org/wiki/High_Efficiency_Video_Coding_tiers_and_levels)
+- [Emby Issue #3956](https://github.com/MediaBrowser/Emby/issues/3956) — bug report filed with Emby
 
 ## License
 
-MIT — do whatever you want with it.
+MIT
